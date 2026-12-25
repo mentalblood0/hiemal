@@ -12,21 +12,43 @@ use serde::Serialize;
 
 use crate::{
     computer::compute,
-    containers::{Object, SetRaw, Vector},
+    containers::{Object, ObjectRaw, SetRaw, Vector},
     default_argument_name::DEFAULT_ARGUMENT_NAME,
     embedded_functions::{EMBEDDED_FUNCTIONS, EmbeddedFunction},
     intermediate_representation::{self, Case, Content, IntermediateRepresentation, Node, Throughs},
+    modules_cache::ModulesCache,
     program::{
-        Condition, Constant, DefinedName, Function, FunctionCall, Match, Module, Path, PathSegment, Program, ProgramAndMetadata, UserFunctionPath, UserFunctionTag,
+        Condition, Constant, DefineAndImport, Function, FunctionCall, Match, Module, Path, PathSegment, Program, ProgramAndMetadata, UserFunctionPath, UserFunctionTag,
     },
     r#type::{Capability, Embedded, Type, TypeKind, TypeProperties},
     value::Value,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone, Ord, Eq, PartialOrd, PartialEq)]
+enum AvailableFunction {
+    Defined(Arc<ProgramAndMetadata>),
+    Exported(Arc<ExportedFunction>),
+}
+
+impl AvailableFunction {
+    fn program_and_metadata(&self) -> &Arc<ProgramAndMetadata> {
+        match self {
+            Self::Defined(result) => result,
+            Self::Exported(exported_function) => &exported_function.body,
+        }
+    }
+}
+
+impl Default for AvailableFunction {
+    fn default() -> Self {
+        Self::Defined(ProgramAndMetadata::default().into())
+    }
+}
+
+#[derive(Clone, Ord, Eq, PartialEq, PartialOrd, Default)]
 struct CompilationContext {
     path: Path,
-    available_functions: Object<UserFunctionPath, ProgramAndMetadata>,
+    available_functions: ObjectRaw<Arc<UserFunctionPath>, AvailableFunction>,
     available_constants: Object<String, Type>,
     entered_user_functions: SetRaw<u128>,
 }
@@ -158,6 +180,7 @@ fn assert_type(got_type: &Type, expected_type_kind: &TypeKind, compilation_conte
     }
 }
 
+#[derive(Clone, Ord, Eq, PartialOrd, PartialEq)]
 struct ExportedFunction {
     compilation_context: CompilationContext,
     body: Arc<ProgramAndMetadata>,
@@ -166,29 +189,32 @@ struct ExportedFunction {
 #[derive(Default)]
 struct GlobalCompilationContext {
     user_functions_calls: Vec<Arc<Node>>,
-    exported_functions: HashMap<Arc<UserFunctionPath>, ExportedFunction>,
     constants_names_to_name_clustered_constants_indices: HashMap<Arc<String>, usize>,
     compiled_programs_cache: HashMap<u128, (Arc<Node>, std::time::Duration)>,
     compiled_programs_cache_misses: usize,
     compiled_programs_cache_hits: usize,
+    modules_cache: ModulesCache,
     time_spent_on_hashing: std::time::Duration,
     saved_compilation_time: std::time::Duration,
 }
 
-fn compile_module(module: &Module, global_compilation_context: &mut GlobalCompilationContext) -> Result<HashMap<Arc<UserFunctionPath>, ExportedFunction>> {
+fn compile_module(module: &Module, global_compilation_context: &mut GlobalCompilationContext) -> Result<HashMap<Arc<UserFunctionPath>, AvailableFunction>> {
     let mut result = HashMap::default();
     let mut current_compilation_context = CompilationContext::default();
-    for (define_index, define) in module.defines.iter().enumerate() {
+    for (define_index, DefineAndImport { define, import }) in module.defines_and_imports.iter().enumerate() {
         current_compilation_context.path.0 = vec![PathSegment::Define(define_index)];
         for (user_function_tags_and_path, body) in define.functions() {
-            current_compilation_context.available_functions.insert(user_function_tags_and_path.path.clone(), body.clone());
+            current_compilation_context.available_functions.insert(user_function_tags_and_path.path.clone(), AvailableFunction::Defined(body.clone()));
             if user_function_tags_and_path.tags.contains(UserFunctionTag::Export) {
                 result.insert(
                     user_function_tags_and_path.path.clone(),
-                    ExportedFunction {
-                        compilation_context: current_compilation_context.clone(),
-                        body: body.clone(),
-                    },
+                    AvailableFunction::Exported(
+                        ExportedFunction {
+                            compilation_context: current_compilation_context.clone(),
+                            body: body.clone(),
+                        }
+                        .into(),
+                    ),
                 );
             }
         }
@@ -353,7 +379,7 @@ fn hash_with_context(
         }
         for function_name in program_with_hash.external_functions_names.iter() {
             function_name.hash(&mut hasher);
-            compilation_context.available_functions.get(function_name)?.hash.hash(&mut hasher);
+            compilation_context.available_functions.get(function_name)?.program_and_metadata().hash.hash(&mut hasher);
         }
         let result = hasher.finish_u128();
         let time_spent_on_hashing = hashing_start.elapsed();
@@ -446,11 +472,23 @@ fn compile_with_context_without_cache(
                     }
                     .into()
                 }
-                Program::Scope { define, compute, allow, forbid } => {
+                Program::Scope {
+                    define,
+                    compute,
+                    allow,
+                    forbid,
+                    import,
+                } => {
                     if allow.is_some() && forbid.is_some() {
                         return Err(compilation_context.error(&BTreeMap::from_iter([("allow", &allow), ("forbid", &forbid)]), &"either `allow` or `forbid`"));
                     }
                     let mut compute_compilation_context = compilation_context.with_additional_path([PathSegment::Compute]);
+                    for (module_alias, module_path) in import {
+                        let module = global_compilation_context.modules_cache.get(module_path)?;
+                        for (available_function_name, available_function) in compile_module(&module, global_compilation_context)? {
+                            compute_compilation_context.available_functions.insert(available_function_name, available_function);
+                        }
+                    }
                     let mut new_constants = Vec::new();
                     let mut constants_name_clustered_indices = Vec::new();
                     let mut result_type_properties = TypeProperties::default();
@@ -472,15 +510,19 @@ fn compile_with_context_without_cache(
                     }
                     for (function_tags_and_path, function_body) in define.functions() {
                         if function_tags_and_path.tags.contains(UserFunctionTag::Export) {
-                            global_compilation_context.exported_functions.insert(
+                            compute_compilation_context.available_functions.insert(
                                 function_tags_and_path.path.clone(),
-                                ExportedFunction {
-                                    compilation_context: compilation_context.clone(),
-                                    body: function_body.clone(),
-                                },
+                                AvailableFunction::Exported(
+                                    ExportedFunction {
+                                        compilation_context: compilation_context.clone(),
+                                        body: function_body.clone(),
+                                    }
+                                    .into(),
+                                )
+                                .into(),
                             );
                         }
-                        compute_compilation_context.available_functions.insert(function_tags_and_path.path.clone(), function_body.clone());
+                        compute_compilation_context.available_functions.insert(function_tags_and_path.path.clone(), AvailableFunction::Defined(function_body.clone()));
                     }
                     let compiled_compute = compile_with_context(compute, &compute_compilation_context, global_compilation_context)?;
                     result_type_properties.unify(&compiled_compute.r#type.properties);
@@ -1460,7 +1502,7 @@ fn compile_with_context_without_cache(
                     },
                     Function::User(user_function_name) => {
                         if let Some(function_body_with_hash) = compilation_context.available_functions.get(user_function_name) {
-                            if compilation_context.entered_user_functions.contains(&function_body_with_hash.hash) {
+                            if compilation_context.entered_user_functions.contains(&function_body_with_hash.program_and_metadata().hash) {
                                 return Err(compilation_context.error(&user_function_name, &"non-recursive function call"));
                             }
                             let mut body_compilation_context = compilation_context.with_additional_path([PathSegment::UserFunctionCall(user_function_name.clone())]);
@@ -1490,8 +1532,9 @@ fn compile_with_context_without_cache(
                                     node: compiled_constant,
                                 });
                             }
-                            body_compilation_context.entered_user_functions.insert(function_body_with_hash.hash);
-                            let compiled_function = compile_with_context(&function_body_with_hash, &body_compilation_context, global_compilation_context)?;
+                            body_compilation_context.entered_user_functions.insert(function_body_with_hash.program_and_metadata().hash);
+                            let compiled_function =
+                                compile_with_context(function_body_with_hash.program_and_metadata(), &body_compilation_context, global_compilation_context)?;
                             let function_index = global_compilation_context.user_functions_calls.len();
                             let r#type = compiled_function.r#type.clone();
                             global_compilation_context.user_functions_calls.push(compiled_function);

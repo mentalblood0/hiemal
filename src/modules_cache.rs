@@ -12,12 +12,12 @@ use crate::program::Module;
 static MODULES_CACHE: LazyLock<Mutex<ModulesCache>> = LazyLock::new(|| Mutex::new(ModulesCache::default()));
 
 #[derive(Default)]
-struct ModulesCache {
-    path_to_module: HashMap<Arc<String>, Arc<Module>>,
+pub struct ModulesCache {
+    path_to_module: HashMap<Arc<std::path::Path>, Arc<Module>>,
 }
 
 impl ModulesCache {
-    pub fn get(&mut self, path: &Arc<String>) -> Result<Arc<Module>> {
+    pub fn get(&mut self, path: &Arc<std::path::Path>) -> Result<Arc<Module>> {
         if let Entry::Occupied(result) = self.path_to_module.entry(path.clone()) {
             Ok(result.get().clone())
         } else {

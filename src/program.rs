@@ -16,10 +16,20 @@ use crate::{
     value::{Value, deserialize_bytes},
 };
 
+type Import = BTreeMap<Arc<String>, Arc<std::path::Path>>;
+
+#[derive(Deserialize, Debug, Clone, PartialOrd, PartialEq, Eq, Ord, Hash)]
+pub struct DefineAndImport {
+    #[serde(default)]
+    pub define: Define,
+    #[serde(default)]
+    pub import: Import,
+}
+
 #[derive(Deserialize, Debug, Clone, PartialOrd, PartialEq, Eq, Ord, Hash, Default)]
 #[serde(transparent)]
 pub struct Module {
-    pub defines: Vec<Define>,
+    pub defines_and_imports: Vec<DefineAndImport>,
 }
 
 #[repr(u8)]
@@ -30,6 +40,8 @@ pub enum Program {
     Scope {
         #[serde(default)]
         define: Define,
+        #[serde(default)]
+        import: Import,
         #[serde(default, rename = "allow")]
         allow: Option<EnumSet<Capability>>,
         #[serde(default, rename = "forbid")]
@@ -138,11 +150,11 @@ unsafe fn arc_get_mut_unchecked<T: ?Sized>(arc: &mut Arc<T>) -> &mut T {
 impl Module {
     pub fn write_external_names(&mut self) {
         let mut available_functions = BTreeMap::new();
-        for define in self.defines.iter_mut() {
-            for (_, constant) in define.constants_mut() {
+        for define_and_import in self.defines_and_imports.iter_mut() {
+            for (_, constant) in define_and_import.define.constants_mut() {
                 unsafe { arc_get_mut_unchecked(&mut *constant) }.write_external_names(&mut available_functions);
             }
-            available_functions.extend(define.functions().map(|(key, value)| (key.path.clone(), value.clone())));
+            available_functions.extend(define_and_import.define.functions().map(|(key, value)| (key.path.clone(), value.clone())));
         }
     }
 }
@@ -353,7 +365,7 @@ impl From<Program> for ProgramAndMetadata {
                     element.hash.hash(&mut hasher);
                 }
             }
-            Program::Scope { define, allow, forbid, compute } => {
+            Program::Scope { define, allow, forbid, compute, import } => {
                 compiles_easily = false;
                 value_only = false;
                 for (name, body) in define.functions() {
@@ -368,6 +380,7 @@ impl From<Program> for ProgramAndMetadata {
                     capability.hash(&mut hasher);
                 }
                 compute.hash.hash(&mut hasher);
+                import.hash(&mut hasher);
             }
             Program::Constant(Constant { constant }) => {
                 value_only = false;
@@ -595,7 +608,7 @@ pub enum UserFunctionTag {
     Export,
 }
 
-pub type UserFunctionPath = Vec<String>;
+pub type UserFunctionPath = Vec<Arc<String>>;
 
 #[derive(Debug, Clone, PartialOrd, PartialEq, Eq, Ord, Hash)]
 pub struct UserFunctionTagsAndPath {
